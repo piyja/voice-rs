@@ -240,6 +240,10 @@ fn main() -> Result<()> {
             let value_of = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
             let db = value_of("--db").map(Into::into).unwrap_or_else(history::default_path);
             let limit = value_of("--limit").and_then(|v| v.parse().ok()).unwrap_or(20);
+            if let Some(i) = args.iter().position(|a| a == "play") {
+                let id: i64 = args.get(i + 1).and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: voice-rs history play <id>"))?;
+                return history::play(&db, id);
+            }
             history::print(&db, limit, value_of("--search").as_deref())?;
         }
         Some("engine-sim") => {
@@ -357,7 +361,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "usage:\n  voice-rs [app] [--key cmd+.] [--single] [--tap-ms N] [--device <name>] [--no-sound]   dictation app (default)\n  voice-rs live [--device <name>]                                always-listening live transcription\n  voice-rs mic [--device <name>] [--no-vad]\n  voice-rs transcribe <file.wav> [--no-vad] [--copy]\n  voice-rs hotkey [--key cmd+.] [--hold]                         headless hotkey dictation\n  voice-rs history [--limit N] [--search text] [--db path]       past dictations\n  voice-rs devices | inspect\n(with cargo: cargo run --release -- app)"
+            "usage:\n  voice-rs [app] [--key cmd+.] [--single] [--tap-ms N] [--device <name>] [--no-sound]   dictation app (default)\n  voice-rs live [--device <name>]                                always-listening live transcription\n  voice-rs mic [--device <name>] [--no-vad]\n  voice-rs transcribe <file.wav> [--no-vad] [--copy]\n  voice-rs hotkey [--key cmd+.] [--hold]                         headless hotkey dictation\n  voice-rs history [--limit N] [--search text] [play <id>]       past dictations\n  voice-rs devices | inspect\n(with cargo: cargo run --release -- app)"
         ),
     }
     Ok(())

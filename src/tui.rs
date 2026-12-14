@@ -639,7 +639,7 @@ mod tests {
     #[test]
     fn history_panel_lists_past_entries_and_closes() {
         let mut app = App::new("Test Mic".into()).with_dictation("cmd+.".into(), true);
-        let e = |id, text: &str| Entry { id, created_at: 1_700_000_000, text: text.into(), audio_secs: 1.0, infer_secs: 0.1 };
+        let e = |id, text: &str| Entry { id, created_at: 1_700_000_000, text: text.into(), audio_secs: 1.0, infer_secs: 0.1, audio_path: None };
         app.open_history(vec![e(1, "older dictation"), e(2, "newer dictation")]);
         assert!(app.history_open());
         let s = render(&app, 90, 20);

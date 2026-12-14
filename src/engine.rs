@@ -235,8 +235,10 @@ fn asr_loop(mut p: Pipeline, jobs: mpsc::Receiver<Job>, tx: Sender<LiveEvent>, h
 fn finish(p: &mut Pipeline, pcm: Vec<f32>, tx: &Sender<LiveEvent>, history: Option<&History>) -> anyhow::Result<()> {
     let _ = tx.send(LiveEvent::Transcribing);
     let audio_secs = pcm.len() as f32 / RATE as f32;
+    // Save the raw recording before transcribing, so it is never lost (even on NoSpeech or a crash).
+    let saved = history.and_then(|h| h.save_audio(&pcm, false));
     let t = Instant::now();
-    let text = p.run(pcm)?; // VAD trim + Parakeet
+    let text = p.run(pcm.clone())?; // VAD trim + Parakeet
     if text.trim().is_empty() {
         let _ = tx.send(LiveEvent::NoSpeech);
         return Ok(());
@@ -245,7 +247,8 @@ fn finish(p: &mut Pipeline, pcm: Vec<f32>, tx: &Sender<LiveEvent>, history: Opti
     let _ = tx.send(LiveEvent::Final { text: text.clone(), audio_secs, infer_secs });
     // Keep it in the history first, so a clipboard failure can't lose the transcript.
     if let Some(h) = history {
-        let _ = h.add(&text, audio_secs, infer_secs);
+        let keep = h.save_audio(&pcm, true).or(saved);
+        let _ = h.add(&text, audio_secs, infer_secs, keep.as_deref());
     }
     match copy_to_clipboard(&text) {
         Ok(()) => {

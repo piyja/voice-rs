@@ -20,10 +20,14 @@ pub struct Entry {
     pub text: String,
     pub audio_secs: f32,
     pub infer_secs: f32,
+    /// WAV file of the recording (16 kHz mono), if it was saved.
+    pub audio_path: Option<String>,
 }
 
 pub struct History {
     conn: Connection,
+    /// Folder for saved recordings (`recordings/` next to the database). None for in-memory test DBs.
+    audio_dir: Option<PathBuf>,
 }
 
 /// Where the database lives unless told otherwise.
@@ -48,7 +52,28 @@ impl History {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Self::init(conn)
+        let mut h = Self::init(conn)?;
+        h.audio_dir = path.parent().map(|d| d.join("recordings"));
+        Ok(h)
+    }
+
+    /// Write the recording as a 16 kHz mono 16-bit WAV. `last.wav` is always overwritten with the
+    /// newest recording (even if no speech was found); `keep` also keeps a permanent timestamped copy.
+    pub fn save_audio(&self, pcm: &[f32], keep: bool) -> Option<PathBuf> {
+        let dir = self.audio_dir.as_ref()?;
+        std::fs::create_dir_all(dir).ok()?;
+        let name = if keep {
+            let now = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
+            format!("{now}.wav")
+        } else {
+            "last.wav".to_string()
+        };
+        let path = dir.join(name);
+        write_wav(&path, pcm).ok()?;
+        if keep {
+            let _ = write_wav(&dir.join("last.wav"), pcm);
+        }
+        Some(path)
     }
 
     fn init(conn: Connection) -> Result<Self> {
@@ -62,14 +87,21 @@ impl History {
              );
              CREATE INDEX IF NOT EXISTS entries_created ON entries(created_at);",
         )?;
-        Ok(Self { conn })
+        // Migration: databases created before audio saving have no audio_path column.
+        let has: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('entries') WHERE name = 'audio_path'")?
+            .exists([])?;
+        if !has {
+            conn.execute("ALTER TABLE entries ADD COLUMN audio_path TEXT", [])?;
+        }
+        Ok(Self { conn, audio_dir: None })
     }
 
-    pub fn add(&self, text: &str, audio_secs: f32, infer_secs: f32) -> Result<i64> {
+    pub fn add(&self, text: &str, audio_secs: f32, infer_secs: f32, audio_path: Option<&Path>) -> Result<i64> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         self.conn.execute(
-            "INSERT INTO entries (created_at, text, audio_secs, infer_secs) VALUES (?1, ?2, ?3, ?4)",
-            params![now, text, audio_secs, infer_secs],
+            "INSERT INTO entries (created_at, text, audio_secs, infer_secs, audio_path) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![now, text, audio_secs, infer_secs, audio_path.map(|p| p.to_string_lossy().into_owned())],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -82,7 +114,7 @@ impl History {
             format!("%{esc}%")
         });
         let mut stmt = self.conn.prepare(
-            "SELECT id, created_at, text, audio_secs, infer_secs FROM entries
+            "SELECT id, created_at, text, audio_secs, infer_secs, audio_path FROM entries
              WHERE (?1 IS NULL OR text LIKE ?1 ESCAPE '\\')
              ORDER BY id DESC LIMIT ?2",
         )?;
@@ -94,12 +126,34 @@ impl History {
                     text: r.get(2)?,
                     audio_secs: r.get(3)?,
                     infer_secs: r.get(4)?,
+                    audio_path: r.get(5)?,
                 })
             })?
             .collect::<std::result::Result<_, _>>()?;
         rows.reverse();
         Ok(rows)
     }
+}
+
+fn write_wav(path: &Path, samples: &[f32]) -> Result<()> {
+    let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(path, spec)?;
+    for &s in samples {
+        w.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)?;
+    }
+    w.finalize()?;
+    Ok(())
+}
+
+/// `voice-rs history play <id>`: play a saved recording (macOS `afplay`, Linux `aplay`).
+pub fn play(db: &Path, id: i64) -> Result<()> {
+    let h = History::open(db)?;
+    let e = h.recent(usize::MAX >> 1, None)?.into_iter().find(|e| e.id == id).context("no entry with that id")?;
+    let path = e.audio_path.context("that entry has no saved audio")?;
+    let player = if cfg!(target_os = "macos") { "afplay" } else { "aplay" };
+    println!("playing {path}");
+    std::process::Command::new(player).arg(&path).status().with_context(|| format!("running {player}"))?;
+    Ok(())
 }
 
 /// `voice-rs history [--limit N] [--search text]`
@@ -113,7 +167,11 @@ pub fn print(db: &Path, limit: usize, query: Option<&str>) -> Result<()> {
         let when = chrono::DateTime::from_timestamp(e.created_at, 0)
             .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
             .unwrap_or_default();
-        println!("#{:<4} {when}  ({:.1}s)  {}", e.id, e.audio_secs, e.text);
+        let mark = if e.audio_path.is_some() { "♪" } else { " " };
+        println!("#{:<4} {when}  ({:.1}s) {mark} {}", e.id, e.audio_secs, e.text);
+        if let Some(p) = &e.audio_path {
+            println!("        {p}");
+        }
     }
     Ok(())
 }
@@ -129,8 +187,8 @@ mod tests {
     #[test]
     fn add_then_read_back_oldest_first() {
         let h = mem();
-        h.add("first", 1.0, 0.1).unwrap();
-        h.add("second", 2.0, 0.2).unwrap();
+        h.add("first", 1.0, 0.1, None).unwrap();
+        h.add("second", 2.0, 0.2, None).unwrap();
         let all = h.recent(10, None).unwrap();
         assert_eq!(all.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["first", "second"]);
         assert_eq!(all[1].audio_secs, 2.0);
@@ -140,7 +198,7 @@ mod tests {
     fn limit_keeps_the_newest() {
         let h = mem();
         for i in 0..5 {
-            h.add(&format!("n{i}"), 1.0, 0.1).unwrap();
+            h.add(&format!("n{i}"), 1.0, 0.1, None).unwrap();
         }
         let got = h.recent(2, None).unwrap();
         assert_eq!(got.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["n3", "n4"]);
@@ -149,8 +207,8 @@ mod tests {
     #[test]
     fn search_is_a_plain_substring_match() {
         let h = mem();
-        h.add("buy milk", 1.0, 0.1).unwrap();
-        h.add("100% done", 1.0, 0.1).unwrap();
+        h.add("buy milk", 1.0, 0.1, None).unwrap();
+        h.add("100% done", 1.0, 0.1, None).unwrap();
         assert_eq!(h.recent(10, Some("milk")).unwrap().len(), 1);
         assert_eq!(h.recent(10, Some("%")).unwrap().len(), 1); // wildcard is not special
         assert_eq!(h.recent(10, Some("zzz")).unwrap().len(), 0);
@@ -160,7 +218,7 @@ mod tests {
     fn survives_reopening_the_file() {
         let path = std::env::temp_dir().join(format!("voice-rs-test-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        History::open(&path).unwrap().add("kept", 1.0, 0.1).unwrap();
+        History::open(&path).unwrap().add("kept", 1.0, 0.1, None).unwrap();
         let again = History::open(&path).unwrap();
         assert_eq!(again.recent(10, None).unwrap()[0].text, "kept");
         let _ = std::fs::remove_file(&path);
