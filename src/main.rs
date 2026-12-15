@@ -17,6 +17,8 @@ mod doubletap;
 mod engine;
 mod history;
 mod live;
+mod models;
+mod models_view;
 mod overlay;
 mod segmenter;
 mod tui;
@@ -29,9 +31,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::{path::Path, time::Instant};
-
-const MODELS: &str = "models";
+use std::time::Instant;
 
 fn describe(env: &Environment, path: &str) -> Result<()> {
     let session = Session::builder(env)?.commit_from_file(path)?;
@@ -91,10 +91,16 @@ struct Pipeline {
 impl Pipeline {
     fn load(env: &Environment, use_vad: bool) -> Result<Self> {
         let t = Instant::now();
-        let asr = asr::Asr::load(env, Path::new(MODELS))?;
-        let vad = vad::Vad::load(env, &Path::new(MODELS).join("silero_vad.onnx"))?;
-        let meter_vad = vad::Vad::load(env, &Path::new(MODELS).join("silero_vad.onnx")).ok();
-        eprintln!("models loaded in {:.2}s", t.elapsed().as_secs_f32());
+        use anyhow::Context;
+        let (am, vm) = (models::active(models::Kind::Asr)?, models::active(models::Kind::Vad)?);
+        let f = |role: &str| am.manifest.files.get(role).cloned().with_context(|| format!("model {} has no {role} file", am.manifest.id));
+        let files = asr::AsrFiles { pre: f("pre")?, enc: f("enc")?, dec: f("dec")?, vocab: f("vocab")? };
+        let asr = asr::Asr::load(env, &am.dir, &files)
+            .with_context(|| format!("loading ASR model {:?} (is it a compatible Parakeet-TDT export?)", am.manifest.id))?;
+        let vad_path = vm.dir.join(vm.manifest.files.get("model").context("VAD manifest has no model file")?);
+        let vad = vad::Vad::load(env, &vad_path).with_context(|| format!("loading VAD model {:?}", vm.manifest.id))?;
+        let meter_vad = vad::Vad::load(env, &vad_path).ok();
+        eprintln!("models loaded in {:.2}s (ASR {}, VAD {})", t.elapsed().as_secs_f32(), am.manifest.id, vm.manifest.id);
         Ok(Self { asr, vad, meter_vad, use_vad, quiet: false })
     }
 
@@ -234,7 +240,28 @@ fn main() -> Result<()> {
                 },
             };
             let p = Pipeline::load(&env, true)?;
-            app::run(p, opts)?;
+            app::run(p, opts, env.clone())?;
+        }
+        Some("models") => {
+            let sub = args.get(2).map(String::as_str);
+            let kind = || models::parse_kind(args.get(3).map(String::as_str).unwrap_or(""));
+            match sub {
+                None | Some("list") => models::cli_list(&env, !args.iter().any(|a| a == "--offline"))?,
+                Some("pull") => models::cli_pull(&env, kind()?, args.get(4).map(String::as_str))?,
+                Some("use") => {
+                    let id = args.get(4).ok_or_else(|| anyhow::anyhow!("usage: voice-rs models use <vad|asr> <id>"))?;
+                    models::cli_use(kind()?, id)?;
+                }
+                Some("check") => {
+                    let p = Pipeline::load(&env, true)?;
+                    let mut p = p;
+                    let silence = vec![0.0f32; 16_000];
+                    let _ = p.asr.transcribe(&silence)?;
+                    let _ = p.vad.probabilities(&silence)?;
+                    println!("ok: the active ASR and VAD models load and run");
+                }
+                _ => bail!("usage: voice-rs models [list [--offline]] | pull <vad|asr> [id|owner/repo] | use <vad|asr> <id> | check"),
+            }
         }
         Some("history") => {
             let value_of = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
@@ -361,7 +388,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "usage:\n  voice-rs [app] [--key cmd+.] [--single] [--tap-ms N] [--device <name>] [--no-sound]   dictation app (default)\n  voice-rs live [--device <name>]                                always-listening live transcription\n  voice-rs mic [--device <name>] [--no-vad]\n  voice-rs transcribe <file.wav> [--no-vad] [--copy]\n  voice-rs hotkey [--key cmd+.] [--hold]                         headless hotkey dictation\n  voice-rs history [--limit N] [--search text] [play <id>]       past dictations\n  voice-rs devices | inspect\n(with cargo: cargo run --release -- app)"
+            "usage:\n  voice-rs [app] [--key cmd+.] [--single] [--tap-ms N] [--device <name>] [--no-sound]   dictation app (default)\n  voice-rs live [--device <name>]                                always-listening live transcription\n  voice-rs mic [--device <name>] [--no-vad]\n  voice-rs transcribe <file.wav> [--no-vad] [--copy]\n  voice-rs hotkey [--key cmd+.] [--hold]                         headless hotkey dictation\n  voice-rs history [--limit N] [--search text] [play <id>]       past dictations\n  voice-rs models [list] | pull <vad|asr> [id] | use <vad|asr> <id> | check   choose / download models\n  voice-rs devices | inspect\n(with cargo: cargo run --release -- app)"
         ),
     }
     Ok(())

@@ -26,11 +26,9 @@ use std::{fs, path::Path};
 
 // ---- Constants: all of these come from the model contract printed by `inspect` ----
 
-/// Token id that means "emit nothing at this frame". It is the LAST entry of vocab.txt (`<blk> 8192`).
-const BLANK: usize = 8192;
 
-/// Number of real token classes: ids 0..=8192 (8192 text pieces + the blank).
-const VOCAB: usize = 8193;
+// The vocabulary size and the blank token are read from vocab.txt, not hard-coded: the blank
+// ("emit nothing at this frame") is the LAST entry (`<blk> 8192` in v3, `<blk> 1024` in v2).
 
 /// Mel bins per frame. Matches `"features_size": 128` in config.json and the preprocessor output.
 const FEAT_BINS: usize = 128;
@@ -50,19 +48,27 @@ pub struct Asr {
     pre: Session, // nemo128.onnx            waveform  -> mel features
     enc: Session, // encoder-model.int8.onnx features  -> encoder frames
     dec: Session, // decoder_joint...onnx    one frame + previous token -> next token + duration
-    vocab: Vec<String>, // token id -> text piece, e.g. 275 -> "▁d"
+    vocab: Vec<String>, // token id -> text piece, e.g. 275 -> "▁d"; the last one is the blank
+}
+
+/// File names of one ASR model inside its folder (they differ between int8 / fp32 exports).
+pub struct AsrFiles {
+    pub pre: String,
+    pub enc: String,
+    pub dec: String,
+    pub vocab: String,
 }
 
 impl Asr {
-    pub fn load(env: &Environment, dir: &Path) -> Result<Self> {
+    pub fn load(env: &Environment, dir: &Path, files: &AsrFiles) -> Result<Self> {
         let sess = |f: &str| -> Result<Session> {
             Ok(Session::builder(env)?.commit_from_file(dir.join(f))?)
         };
         Ok(Self {
-            pre: sess("nemo128.onnx")?,
-            enc: sess("encoder-model.int8.onnx")?,
-            dec: sess("decoder_joint-model.int8.onnx")?,
-            vocab: load_vocab(&dir.join("vocab.txt"))?,
+            pre: sess(&files.pre)?,
+            enc: sess(&files.enc)?,
+            dec: sess(&files.dec)?,
+            vocab: load_vocab(&dir.join(&files.vocab))?,
         })
     }
 
@@ -153,7 +159,9 @@ impl Asr {
         //   s1,s2 the LSTM memory (two tensors, h and c); starts as all zeros
         let mut s1 = vec![0f32; STATE_LEN];
         let mut s2 = vec![0f32; STATE_LEN];
-        let mut last = BLANK as i32;
+        let blank = self.vocab.len() - 1;
+        let nvocab = self.vocab.len();
+        let mut last = blank as i32;
         let mut tokens: Vec<usize> = Vec::new();
         let mut t = 0usize;
         let mut symbols_here = 0usize; // tokens emitted on this frame without moving on
@@ -185,10 +193,10 @@ impl Asr {
             let (_, logits) = out["outputs"].try_extract_tensor::<f32>()?;
 
             // Split the 8198 scores and pick the best of each group.
-            let token = argmax(&logits[..VOCAB]); // which token (or blank)
-            let dur = argmax(&logits[VOCAB..]); // skip how many frames: 0..=4
+            let token = argmax(&logits[..nvocab]); // which token (or blank)
+            let dur = argmax(&logits[nvocab..]); // skip how many frames: 0..=4
 
-            if token != BLANK {
+            if token != blank {
                 // A real token: remember it, and let the predictor "hear" it next step.
                 tokens.push(token);
                 last = token as i32;
@@ -203,7 +211,7 @@ impl Asr {
                 // Normal case: the model told us how far to jump.
                 t += dur;
                 symbols_here = 0;
-            } else if token == BLANK {
+            } else if token == blank {
                 // Blank with duration 0 would loop forever on this frame, so always advance.
                 t += 1;
                 symbols_here = 0;
@@ -262,15 +270,17 @@ fn argmax(v: &[f32]) -> usize {
 /// space (rsplit_once) because the piece itself could contain odd characters.
 fn load_vocab(path: &Path) -> Result<Vec<String>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {path:?}"))?;
-    let mut vocab = vec![String::new(); VOCAB];
-    for line in text.lines() {
-        if let Some((tok, id)) = line.rsplit_once(' ') {
-            if let Ok(id) = id.parse::<usize>() {
-                if id < VOCAB {
-                    vocab[id] = tok.to_string();
-                }
-            }
-        }
+    let entries: Vec<(usize, &str)> = text
+        .lines()
+        .filter_map(|line| {
+            let (tok, id) = line.rsplit_once(' ')?;
+            Some((id.parse::<usize>().ok()?, tok))
+        })
+        .collect();
+    let size = entries.iter().map(|(id, _)| id + 1).max().context("vocab.txt has no entries")?;
+    let mut vocab = vec![String::new(); size];
+    for (id, tok) in entries {
+        vocab[id] = tok.to_string();
     }
     Ok(vocab)
 }

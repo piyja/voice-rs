@@ -16,6 +16,8 @@ use crate::audio::{self, Recording};
 use crate::dictate::cue;
 use crate::doubletap::DoubleTap;
 use crate::engine::{self, Cmd};
+use crate::models;
+use crate::models_view::{spawn_fetch, spawn_install, Action, ModelsMsg, ModelsView};
 use crate::history::History;
 use crate::live::LiveEvent;
 use crate::overlay::{last_words, Overlay, Phase, LIVE_WORDS, WAVE_BARS};
@@ -215,7 +217,7 @@ impl Controller {
     }
 }
 
-pub fn run(pipeline: Pipeline, opts: Opts) -> Result<()> {
+pub fn run(pipeline: Pipeline, opts: Opts, env: ort::environment::Environment) -> Result<()> {
     let hotkey: HotKey = opts.key.parse().map_err(|e| anyhow!("bad --key {:?}: {e}", opts.key))?;
     let device_name = audio::resolve_device_name(opts.device.as_deref())?;
 
@@ -270,6 +272,9 @@ pub fn run(pipeline: Pipeline, opts: Opts) -> Result<()> {
 
     let mut terminal = ratatui::init();
     let hk_rx = GlobalHotKeyEvent::receiver();
+    // The Models screen (Tab): created on first use; background fetches/downloads report here.
+    let mut mview: Option<ModelsView> = None;
+    let (mtx, mrx) = mpsc::channel::<ModelsMsg>();
 
     let result = (|| -> Result<()> {
         loop {
@@ -298,11 +303,45 @@ pub fn run(pipeline: Pipeline, opts: Opts) -> Result<()> {
                 ctl.show(Phase::Hidden);
             }
 
+            while let Ok(m) = mrx.try_recv() {
+                if let Some(v) = mview.as_mut() {
+                    v.apply(m);
+                }
+            }
+
             // 4. draw, then wait up to 20 ms for a key
-            terminal.draw(|f| app.draw(f))?;
+            terminal.draw(|f| match &mview {
+                Some(v) => v.draw(f),
+                None => app.draw(f),
+            })?;
             if event::poll(Duration::from_millis(20))? {
                 if let KeyEvt::Key(k) = event::read()? {
                     if k.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    if let Some(v) = mview.as_mut() {
+                        match v.handle_key(k) {
+                            Action::None => {}
+                            Action::Back => mview = None,
+                            Action::Quit => break,
+                            Action::Fetch(kind, q) => {
+                                v.mark_loading(kind);
+                                spawn_fetch(kind, q, mtx.clone());
+                            }
+                            Action::Download(r) => {
+                                if let Some(c) = v.candidate(&r) {
+                                    spawn_install(c, env.clone(), mtx.clone());
+                                }
+                            }
+                            Action::Use(kind, id) => {
+                                let mut cfg = models::Config::load();
+                                cfg.set(kind, &id);
+                                match cfg.save() {
+                                    Ok(()) => v.used(kind, &id),
+                                    Err(e) => v.apply(ModelsMsg::Failed(id, format!("could not save config: {e:#}"))),
+                                }
+                            }
+                        }
                         continue;
                     }
                     if app.help_open() {
@@ -341,6 +380,16 @@ pub fn run(pipeline: Pipeline, opts: Opts) -> Result<()> {
                         continue;
                     }
                     match k.code {
+                        KeyCode::Tab => {
+                            let mut v = ModelsView::new();
+                            for kind in [models::Kind::Vad, models::Kind::Asr] {
+                                if v.needs_fetch(kind) {
+                                    v.mark_loading(kind);
+                                    spawn_fetch(kind, None, mtx.clone());
+                                }
+                            }
+                            mview = Some(v);
+                        }
                         KeyCode::Char('q') | KeyCode::Esc => break,
                         KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break,
                         KeyCode::Char('c') => app.clear(),

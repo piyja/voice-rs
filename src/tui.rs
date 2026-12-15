@@ -122,6 +122,7 @@ const HELP: &[(&str, &str)] = &[
     ("space", "start / stop recording (in this window)"),
     ("m", "choose the microphone"),
     ("t", "history of past dictations"),
+    ("Tab", "models: choose / download VAD and ASR models"),
     ("h", "turn the global hotkey on / off"),
     ("c", "clear the transcript on screen"),
     ("?", "this help"),
@@ -440,9 +441,9 @@ impl App {
             hint("h", "hotkey");
             hint("t", "history");
             hint("m", "mic");
+            hint("Tab", "models");
         }
         hint("?", "help");
-        hint("c", "clear");
         hint("q", "quit");
         if let Some(n) = &self.note {
             keys.push(Span::styled(format!("  ✓ {n}"), Style::new().fg(Color::Green)));

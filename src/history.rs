@@ -30,20 +30,25 @@ pub struct History {
     audio_dir: Option<PathBuf>,
 }
 
-/// Where the database lives unless told otherwise.
-pub fn default_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("VOICE_RS_DB") {
-        return PathBuf::from(p);
-    }
+/// The per-user data folder this app uses (macOS: ~/Library/Application Support/voice-rs).
+pub fn data_dir() -> PathBuf {
     let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let dir = if cfg!(target_os = "macos") {
+    let base = if cfg!(target_os = "macos") {
         home().join("Library/Application Support")
     } else if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home)
     } else {
         std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share"))
     };
-    dir.join("voice-rs").join("history.db")
+    base.join("voice-rs")
+}
+
+/// Where the database lives unless told otherwise.
+pub fn default_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("VOICE_RS_DB") {
+        return PathBuf::from(p);
+    }
+    data_dir().join("history.db")
 }
 
 impl History {

@@ -11,3 +11,7 @@
 11. Platform step 8: hardware acceleration per OS via ONNX Runtime execution providers (CoreML, CUDA/TensorRT, DirectML, ROCm, OpenVINO), a `bench` command, and a log line showing which provider is active.
 12. Platform step 9: resolve the models folder from a standard data directory instead of a relative `models/`; ties in with item 1 (download script). Optionally use the `directories` crate for data paths.
 13. Platform step 10: CI build matrix for macOS, Linux and Windows, plus packaging (.app, .msi/.exe, AppImage/deb) and ONNX Runtime library handling per OS.
+14. Model manager (done, macOS): `voice-rs models list|pull|use|check` and a Models screen in the app (Tab). Models are listed live from the Hugging Face API, filtered to what this app can run (Parakeet-TDT ASR, Silero VAD), downloaded with checksum verification into ~/Library/Application Support/voice-rs/models/.
+15. Model manager: switching models currently needs an app restart; hot-swap the loaded pipeline instead.
+16. Model manager: `models add <folder>` for bring-your-own local models, `models rm <id>`, and `models migrate` to move the old ./models folder into Application Support.
+17. Model manager: more ASR families (CTC, RNNT, Whisper) appear in the list only once their backend exists (see README "Model compatibility").

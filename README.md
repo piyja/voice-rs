@@ -106,3 +106,17 @@ having them hard-coded. `Pipeline` would hold a `Box<dyn AsrBackend>`.
    compare the word error rate on a few clips. The sherpa-onnx and `onnx-asr` projects already
    implement many families and are good references for the exact decoding rules.
 5. Register it under a `type` name so `--model` can select it.
+
+# Choosing models
+
+Models live in `~/Library/Application Support/voice-rs/models/` (override with `VOICE_RS_MODELS`).
+
+    voice-rs models list [--offline]        installed models + what Hugging Face offers that this app can run
+    voice-rs models pull asr|vad [id]       download one (checksum-verified); no id = pick from a list
+    voice-rs models use asr|vad <id>        choose the active one (applies on next start)
+    voice-rs models check                   load the active models and run them on silence
+
+In the app press `Tab` for the Models screen: `←/→` VAD/ASR, `Enter` downloads or selects, `/` searches Hugging Face, `r` refreshes.
+The list is fetched live; a repo is shown only if it is compatible: ASR needs `config.json` with `model_type: nemo-conformer-tdt`
+and 128 mel bins plus the `nemo128 / encoder-model / decoder_joint-model / vocab.txt` files; VAD needs `silero_vad.onnx`
+(and passes a run on silence, otherwise it is removed again). If nothing is configured, the old `./models` folder is still used.
